@@ -83,6 +83,13 @@ class MainWindow(QMainWindow):
     # ----- helpers -----------------------------------------------------------
 
     def refresh_devices(self) -> None:
+        # Re-scan the hardware so newly plugged-in / removed devices show up.
+        # PortAudio caches its device list, so without this the button would
+        # just re-display the same stale set. Safe only while not routing, which
+        # the UI already guarantees (Refresh is disabled during routing).
+        if not self.router.is_running():
+            self.router.refresh_devices()
+
         self.output_devices = self.router.list_output_devices()
         self.has_system_audio = self.router.has_system_audio_source()
 

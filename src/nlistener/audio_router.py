@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import queue
 import shutil
 import struct
 import subprocess
@@ -9,7 +8,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import sounddevice as sd
@@ -187,46 +186,134 @@ class AudioSource:
         return self.kind in (KIND_SYSTEM_LOOPBACK, KIND_SYSTEM_MONITOR)
 
 
+class _RingBuffer:
+    """Preallocated single-producer / single-consumer float32 ring buffer.
+
+    The producer (capture callback or file reader) writes frames; the consumer
+    (the output stream callback) reads them. Nothing is allocated after
+    construction, so the real-time output callback never touches the heap — the
+    main cause of audible dropouts. A short lock keeps the read/write indices
+    consistent across the two threads; the critical sections are O(1) index math
+    plus one contiguous copy.
+    """
+
+    def __init__(self, capacity_frames: int, channels: int) -> None:
+        self._buf = np.zeros((capacity_frames, channels), dtype=np.float32)
+        self._cap = capacity_frames
+        self._channels = channels
+        self._read = 0
+        self._count = 0  # frames currently buffered
+        self._lock = threading.Lock()
+
+    def _write_locked(self, data: np.ndarray) -> None:
+        n = data.shape[0]
+        write = (self._read + self._count) % self._cap
+        end = write + n
+        if end <= self._cap:
+            self._buf[write:end] = data
+        else:
+            first = self._cap - write
+            self._buf[write:] = data[:first]
+            self._buf[: n - first] = data[first:]
+        self._count += n
+
+    def write(self, data: np.ndarray) -> None:
+        """Append frames, dropping the oldest buffered audio if the buffer is
+        full. Keeps the most recent audio so playback stays near real time."""
+        n = data.shape[0]
+        if n == 0:
+            return
+        with self._lock:
+            if n >= self._cap:
+                # The new block alone fills (or exceeds) the buffer: keep its tail.
+                data = data[-self._cap :]
+                n = data.shape[0]
+                self._read = 0
+                self._count = 0
+            free = self._cap - self._count
+            if n > free:
+                drop = n - free
+                self._read = (self._read + drop) % self._cap
+                self._count -= drop
+            self._write_locked(data)
+
+    def write_if_room(self, data: np.ndarray) -> bool:
+        """Append frames only if they all fit without dropping. Returns False
+        (writing nothing) when the buffer is too full — used for file playback
+        backpressure, which waits and retries instead of dropping audio."""
+        n = data.shape[0]
+        if n == 0:
+            return True
+        with self._lock:
+            if n > self._cap - self._count:
+                return False
+            self._write_locked(data)
+            return True
+
+    def trim(self, max_frames: int) -> None:
+        """Drop the oldest frames so at most `max_frames` remain. Bounds the
+        live-capture latency: input and output run on independent clocks, so
+        without this the backlog (and the delay) would grow with drift."""
+        with self._lock:
+            if self._count > max_frames:
+                drop = self._count - max_frames
+                self._read = (self._read + drop) % self._cap
+                self._count -= drop
+
+    def read_into(self, out: np.ndarray) -> int:
+        """Fill `out` with buffered frames (zero-padding any shortfall) and
+        return how many real frames were available."""
+        frames = out.shape[0]
+        with self._lock:
+            avail = frames if self._count >= frames else self._count
+            if avail:
+                end = self._read + avail
+                if end <= self._cap:
+                    out[:avail] = self._buf[self._read : end]
+                else:
+                    first = self._cap - self._read
+                    out[:first] = self._buf[self._read :]
+                    out[first:avail] = self._buf[: avail - first]
+                self._read = end % self._cap
+                self._count -= avail
+            if avail < frames:
+                out[avail:] = 0
+            return avail
+
+    def pending_frames(self) -> int:
+        with self._lock:
+            return self._count
+
+
 class _OutputWorker:
-    def __init__(self, device_index: int, channels: int, samplerate: float, blocksize: int) -> None:
+    def __init__(
+        self,
+        device_index: int,
+        channels: int,
+        samplerate: float,
+        blocksize: int,
+        latency: str | float = "low",
+    ) -> None:
         self.device_index = device_index
         self.channels = channels
         self.samplerate = samplerate
         self.blocksize = blocksize
-        self.queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=64)
+        self.latency = latency
+        # Keep the live-capture backlog tight (~80 ms) so clock drift is trimmed
+        # before it becomes an audible delay; a couple of blocks still fit so
+        # ordinary scheduling jitter does not cause drops.
+        self._max_pending = max(blocksize * 2, int(samplerate * 0.08))
+        # The ring holds well above the drift cap so file-playback backpressure
+        # (which fills it rather than dropping) has room and never underruns.
+        capacity = max(self._max_pending * 4, blocksize * 8, int(samplerate * 0.5))
+        self._ring = _RingBuffer(capacity, channels)
         self._stream: sd.OutputStream | None = None
-        self._lock = threading.Lock()
-        self._pending = np.zeros((0, channels), dtype=np.float32)
 
     def start(self) -> None:
-        # Cap how much audio may queue up on the output side. Input (loopback)
-        # and output run on independent clocks; without a cap, clock drift lets
-        # latency grow until playback lags badly. ~0.5 s is plenty of cushion.
-        max_pending = int(self.samplerate * 0.5)
-
         def callback(outdata: np.ndarray, frames: int, _time, _status) -> None:
-            while self._pending.shape[0] < frames:
-                try:
-                    chunk = self.queue.get_nowait()
-                except queue.Empty:
-                    break
-                self._pending = np.vstack((self._pending, chunk))
-
-            # Drop the oldest audio if we have drifted too far ahead, so output
-            # stays close to real time instead of accumulating latency.
-            if self._pending.shape[0] > max_pending:
-                self._pending = self._pending[-max_pending:]
-
-            if self._pending.shape[0] >= frames:
-                outdata[:] = self._pending[:frames]
-                self._pending = self._pending[frames:]
-            else:
-                available = self._pending.shape[0]
-                if available > 0:
-                    outdata[:available] = self._pending
-                if available < frames:
-                    outdata[available:] = 0
-                self._pending = np.zeros((0, self.channels), dtype=np.float32)
+            # Pure copy out of the preallocated ring — no allocation, no locks
+            # beyond the ring's O(1) index update. Underflow zero-pads itself.
+            self._ring.read_into(outdata)
 
         self._stream = sd.OutputStream(
             device=self.device_index,
@@ -235,34 +322,29 @@ class _OutputWorker:
             blocksize=self.blocksize,
             dtype="float32",
             callback=callback,
-            # "high" gives PortAudio a larger safety buffer — far fewer dropouts
-            # on real hardware than "low", at the cost of a little latency.
-            latency="high",
+            # "low" requests the device's smallest stable buffer, minimizing
+            # routing delay. Raise to "high" if a particular device drops out.
+            latency=self.latency,
         )
         self._stream.start()
 
     def push_chunk(self, chunk: np.ndarray, block: bool = False) -> None:
         if not block:
-            with self._lock:
-                if self.queue.full():
-                    try:
-                        self.queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                try:
-                    self.queue.put_nowait(chunk)
-                except queue.Full:
-                    pass
+            # Live capture: never block the audio thread. Append and trim the
+            # backlog back to the drift cap so delay stays bounded.
+            self._ring.write(chunk)
+            self._ring.trim(self._max_pending)
             return
         # Backpressure mode (file playback): wait for room instead of dropping,
         # so decoding is throttled to playback speed. Bail out once the stream
         # is torn down by stop().
         while self._stream is not None:
-            try:
-                self.queue.put(chunk, timeout=0.1)
+            if self._ring.write_if_room(chunk):
                 return
-            except queue.Full:
-                continue
+            time.sleep(0.005)
+
+    def pending_frames(self) -> int:
+        return self._ring.pending_frames()
 
     def stop(self) -> None:
         if self._stream is not None:
@@ -276,20 +358,58 @@ class AudioRouter:
         self._input_stream: sd.InputStream | None = None
         self._file_proc: subprocess.Popen | None = None
         self._file_thread: threading.Thread | None = None
-        self._output_workers: Dict[int, _OutputWorker] = {}
-        self._dispatcher_thread: threading.Thread | None = None
-        self._dispatch_running = threading.Event()
-        self._fanout_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=128)
-        self._blocking_fanout = False
+        # Output workers are fanned out to directly from the producer (capture
+        # callback or file reader) — no dispatcher thread or intermediate queue,
+        # so audio reaches the devices with one fewer thread hop of delay. Held
+        # as an immutable tuple so the capture callback can iterate it without
+        # locking while stop() swaps it out.
+        self._workers: Tuple[_OutputWorker, ...] = ()
+        self._routing_active = threading.Event()
         self._channels = 2
         self._samplerate = 48000.0
         self._blocksize = 256
+        # Request the smallest stable device buffer on both input and output so
+        # routing adds as little delay as possible. "low" can be raised to
+        # "high" if a specific device glitches, trading latency for safety.
+        self._latency: str | float = "low"
         self._saved_system_output: Optional[_SavedSystemOutput] = None
+        # While routing, the system output is pinned to the device whose audio
+        # we capture, so the signal is never lost if the user switches outputs
+        # mid-routing. One watcher thread enforces this; the pinned target is
+        # platform-specific:
+        #   macOS  - the loopback device's CoreAudio ID (output is forced to it).
+        #   Linux  - the PulseAudio/PipeWire sink whose monitor we tap.
+        self._loopback_device_id: Optional[int] = None
+        self._locked_sink_name: Optional[str] = None
+        self._output_lock_running = threading.Event()
+        self._output_lock_thread: Optional[threading.Thread] = None
         # Peak amplitude (0..1) of the most recent captured block, for the UI to
         # show whether the source is actually receiving audio.
         self._input_level = 0.0
 
     # ----- device discovery -------------------------------------------------
+
+    def refresh_devices(self) -> None:
+        """Force PortAudio to re-scan the available audio devices.
+
+        PortAudio snapshots the device list when it initializes and never
+        re-scans on its own, so `sd.query_devices()` keeps returning that stale
+        snapshot even after a device is plugged in or removed. Terminating and
+        re-initializing PortAudio rebuilds the list. This tears down any open
+        streams, so it must only be called while nothing is routing.
+        """
+        if self.is_running():
+            raise RuntimeError("Cannot refresh devices while routing is active.")
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            # If re-init fails for any reason, fall back to the cached list
+            # rather than leaving PortAudio in a torn-down state.
+            try:
+                sd._initialize()
+            except Exception:
+                pass
 
     @staticmethod
     def _wasapi_hostapi_index() -> Optional[int]:
@@ -428,9 +548,9 @@ class AudioRouter:
         return None
 
     @staticmethod
-    def _linux_default_monitor_name() -> Optional[str]:
-        """Best-effort: the monitor source name of the current default sink,
-        via `pactl`. Returns None if pactl is unavailable."""
+    def _linux_default_sink() -> Optional[str]:
+        """The current default PulseAudio/PipeWire sink name, via `pactl`.
+        Returns None if pactl is unavailable or the query fails."""
         if not shutil.which("pactl"):
             return None
         try:
@@ -439,9 +559,16 @@ class AudioRouter:
                 capture_output=True, text=True, timeout=2.0,
             )
             sink = result.stdout.strip()
-            return f"{sink}.monitor" if sink else None
+            return sink or None
         except Exception:
             return None
+
+    @classmethod
+    def _linux_default_monitor_name(cls) -> Optional[str]:
+        """Best-effort: the monitor source name of the current default sink,
+        via `pactl`. Returns None if pactl is unavailable."""
+        sink = cls._linux_default_sink()
+        return f"{sink}.monitor" if sink else None
 
     @staticmethod
     def system_audio_setup_hint() -> str:
@@ -584,18 +711,37 @@ class AudioRouter:
     def is_running(self) -> bool:
         return self._input_stream is not None or self._file_proc is not None
 
-    # ----- macOS system-output switching ------------------------------------
+    # ----- system-output locking --------------------------------------------
+
+    def _setup_output_lock(self, source: AudioSource) -> None:
+        """Pin the system output to the device we capture, for as long as
+        routing runs, then start the watcher that enforces it. Platform-specific:
+
+        - macOS  : switch the system output to the loopback device (BlackHole)
+                   and keep it there (BlackHole is silent, so we must switch).
+        - Linux  : lock the default sink to the one whose monitor we tap, so a
+                   mid-routing sink change does not leave the monitor silent.
+        - Windows: no reliable API to set the default playback device without
+                   extra COM dependencies, so the output is not locked; see the
+                   note in _setup_windows_output_lock.
+
+        Raises RuntimeError on macOS if switching is required but impossible,
+        rather than silently routing no audio."""
+        if not source.is_system_audio:
+            return
+        if sys.platform == "darwin":
+            self._switch_system_output_to_loopback(source)
+        elif sys.platform.startswith("linux") or sys.platform.startswith("freebsd"):
+            self._setup_linux_sink_lock(source)
+        elif sys.platform.startswith("win"):
+            self._setup_windows_output_lock(source)
+        self._start_output_lock()
 
     def _switch_system_output_to_loopback(self, source: AudioSource) -> None:
-        """On macOS, point the system output at the loopback device (BlackHole)
-        so all app/system audio flows into our capture source. The previous
-        output is saved and restored on stop(). No-op on other platforms or if
-        the source is not a loopback device.
-
-        Raises RuntimeError with an actionable message if switching is required
-        but impossible, rather than silently routing no audio."""
-        if sys.platform != "darwin" or not source.is_system_audio:
-            return
+        """macOS: point the system output at the loopback device (BlackHole) so
+        all app/system audio flows into our capture source, and record the
+        loopback ID so the watcher can keep the output pinned to it. The
+        previous output is saved and restored on stop()."""
         ca, objc_mod = _load_coreaudio()
         if ca is None:
             raise RuntimeError(
@@ -619,18 +765,111 @@ class AudioRouter:
         except Exception as error:
             raise RuntimeError(f"Could not read the current system output device: {error}")
 
-        # Don't switch (or save) if system output is already the loopback device.
-        if saved.default_output_id == loopback_id:
-            return
+        # Switch only if we are not already on the loopback device. Either way,
+        # remember the loopback ID so the watcher pins the output to it.
+        if saved.default_output_id != loopback_id:
+            err_output = _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultOutputDevice, loopback_id)
+            err_system = _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultSystemOutputDevice, loopback_id)
+            if err_output != 0 and err_system != 0:
+                raise RuntimeError(
+                    "Failed to switch the macOS system output to the loopback device "
+                    f"(CoreAudio error {err_output})."
+                )
+            self._saved_system_output = saved
 
-        err_output = _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultOutputDevice, loopback_id)
-        err_system = _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultSystemOutputDevice, loopback_id)
-        if err_output != 0 and err_system != 0:
-            raise RuntimeError(
-                "Failed to switch the macOS system output to the loopback device "
-                f"(CoreAudio error {err_output})."
+        self._loopback_device_id = loopback_id
+
+    def _setup_linux_sink_lock(self, source: AudioSource) -> None:
+        """Linux: record the sink whose monitor we tap so the watcher can keep
+        it as the default sink. Capture is non-intrusive (audio keeps playing on
+        that sink), but if the user changes the default sink mid-routing, new
+        audio follows the new sink and our monitor goes silent. Pinning the
+        default sink back prevents that. No system output is changed up front,
+        so nothing needs restoring on stop()."""
+        name = source.name
+        suffix = ".monitor"
+        if name.endswith(suffix):
+            self._locked_sink_name = name[: -len(suffix)]
+        else:
+            # Fall back to the current default sink if the source name is not a
+            # plain "<sink>.monitor" (e.g. a differently-named monitor source).
+            self._locked_sink_name = self._linux_default_sink()
+
+    def _setup_windows_output_lock(self, source: AudioSource) -> None:
+        """Windows: no lock is applied. WASAPI loopback captures the device that
+        was default when routing started; if the user changes the default
+        playback device mid-routing, apps follow it and our loopback goes
+        silent. Forcing the default device back requires the undocumented
+        IPolicyConfig COM interface (not available without extra dependencies
+        such as pycaw/comtypes), so this is intentionally a no-op. Restart
+        routing after switching outputs to re-bind to the new default."""
+        return
+
+    def _start_output_lock(self) -> None:
+        """Begin enforcing that the system output stays pinned to the device we
+        capture while routing. If the user switches the output elsewhere (System
+        Settings, menu-bar, Control Center), the watcher snaps it back so the
+        capture signal is never lost. No-op when there is nothing to pin (e.g.
+        Windows, or no loopback/monitor target found)."""
+        if self._output_lock_thread is not None:
+            return
+        if self._loopback_device_id is None and self._locked_sink_name is None:
+            return
+        self._output_lock_running.set()
+        self._output_lock_thread = threading.Thread(target=self._output_lock_loop, daemon=True)
+        self._output_lock_thread.start()
+
+    def _output_lock_loop(self) -> None:
+        # Load the macOS CoreAudio bindings once up front; unused on Linux.
+        ca = None
+        if self._loopback_device_id is not None:
+            ca, _ = _load_coreaudio()
+            if ca is None:
+                return
+        # Poll often enough that a manual switch is reverted almost immediately.
+        # CoreAudio reads are cheap C calls (~150 ms); the Linux path shells out
+        # to pactl, so poll it a little less aggressively (~400 ms).
+        interval = 0.15 if self._loopback_device_id is not None else 0.4
+        while self._output_lock_running.is_set():
+            try:
+                if self._loopback_device_id is not None:
+                    self._enforce_macos_output(ca)
+                elif self._locked_sink_name is not None:
+                    self._enforce_linux_sink()
+            except Exception:
+                pass
+            self._output_lock_running.wait(interval)
+
+    def _enforce_macos_output(self, ca) -> None:
+        loopback_id = self._loopback_device_id
+        if loopback_id is None:
+            return
+        current = _ca_get_device_id(ca, ca.kAudioHardwarePropertyDefaultOutputDevice)
+        if current != loopback_id:
+            _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultOutputDevice, loopback_id)
+            _ca_set_device_id(ca, ca.kAudioHardwarePropertyDefaultSystemOutputDevice, loopback_id)
+
+    def _enforce_linux_sink(self) -> None:
+        sink = self._locked_sink_name
+        if not sink:
+            return
+        current = self._linux_default_sink()
+        if current and current != sink:
+            subprocess.run(
+                ["pactl", "set-default-sink", sink],
+                capture_output=True, text=True, timeout=2.0,
             )
-        self._saved_system_output = saved
+
+    def _stop_output_lock(self) -> None:
+        """Stop enforcing the output lock, releasing the system output so the
+        user can freely pick any device again."""
+        self._output_lock_running.clear()
+        thread = self._output_lock_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._output_lock_thread = None
+        self._loopback_device_id = None
+        self._locked_sink_name = None
 
     def _restore_system_output(self) -> None:
         """Restore the macOS system output device saved before routing started."""
@@ -651,45 +890,34 @@ class AudioRouter:
     def _start_outputs(
         self, output_devices: List[int], samplerate: float, channels: int, blocksize: int
     ) -> None:
+        workers: List[_OutputWorker] = []
         for device_id in output_devices:
             worker = _OutputWorker(
                 device_index=device_id,
                 channels=channels,
                 samplerate=samplerate,
                 blocksize=blocksize,
+                latency=self._latency,
             )
             worker.start()
-            self._output_workers[device_id] = worker
+            workers.append(worker)
 
-        self._dispatch_running.set()
-        self._dispatcher_thread = threading.Thread(target=self._dispatch_loop, daemon=True)
-        self._dispatcher_thread.start()
+        self._workers = tuple(workers)
+        self._routing_active.set()
 
-    def _enqueue_fanout(self, chunk: np.ndarray, block: bool) -> None:
-        if not block:
-            if self._fanout_queue.full():
-                try:
-                    self._fanout_queue.get_nowait()
-                except queue.Empty:
-                    pass
-            try:
-                self._fanout_queue.put_nowait(chunk)
-            except queue.Full:
-                pass
-            return
-        while self._dispatch_running.is_set():
-            try:
-                self._fanout_queue.put(chunk, timeout=0.1)
-                return
-            except queue.Full:
-                continue
+    def _fanout(self, chunk: np.ndarray, block: bool) -> None:
+        """Hand one captured/decoded block to every output device directly.
+        `self._workers` is an immutable tuple, so this is safe to call from the
+        real-time capture callback without locking."""
+        for worker in self._workers:
+            worker.push_chunk(chunk, block=block)
 
     def start(
         self,
         source: AudioSource,
         output_devices: List[int],
         channels: int = 2,
-        blocksize: int = 1024,
+        blocksize: int = 256,
     ) -> None:
         if not output_devices:
             raise ValueError("Please select at least one output device.")
@@ -706,19 +934,18 @@ class AudioRouter:
         self._channels = compatible_channels
         self._samplerate = samplerate
         self._blocksize = blocksize
-        self._output_workers = {}
-        self._blocking_fanout = False
+        self._workers = ()
         self._input_level = 0.0
 
         try:
-            self._switch_system_output_to_loopback(source)
+            self._setup_output_lock(source)
             self._start_outputs(unique_outputs, samplerate, compatible_channels, blocksize)
 
             def callback(indata: np.ndarray, _frames: int, _time, _status) -> None:
                 chunk = np.array(indata, dtype=np.float32, copy=True)
                 if chunk.size:
                     self._input_level = float(np.max(np.abs(chunk)))
-                self._enqueue_fanout(chunk, block=False)
+                self._fanout(chunk, block=False)
 
             self._input_stream = sd.InputStream(
                 device=source.index,
@@ -727,7 +954,7 @@ class AudioRouter:
                 blocksize=blocksize,
                 dtype="float32",
                 callback=callback,
-                latency="high",
+                latency=self._latency,
                 extra_settings=self._input_extra_settings(source),
             )
             self._input_stream.start()
@@ -766,8 +993,7 @@ class AudioRouter:
         self._channels = compatible_channels
         self._samplerate = samplerate
         self._blocksize = blocksize
-        self._output_workers = {}
-        self._blocking_fanout = True
+        self._workers = ()
 
         try:
             self._start_outputs(unique_outputs, samplerate, compatible_channels, blocksize)
@@ -814,7 +1040,7 @@ class AudioRouter:
         completed = False
 
         try:
-            while self._dispatch_running.is_set():
+            while self._routing_active.is_set():
                 data = proc.stdout.read(bytes_needed)
                 if not data:
                     completed = True
@@ -826,44 +1052,32 @@ class AudioRouter:
                     continue
                 chunk = samples[:usable].reshape(-1, channels).copy()
 
-                self._enqueue_fanout(chunk, block=True)
+                self._fanout(chunk, block=True)
                 frames_emitted += chunk.shape[0]
 
                 # Pace decoding to real time so buffers neither starve nor overflow.
                 remaining = (start_time + frames_emitted / float(samplerate)) - time.monotonic()
-                while remaining > 0 and self._dispatch_running.is_set():
+                while remaining > 0 and self._routing_active.is_set():
                     nap = min(0.05, remaining)
                     time.sleep(nap)
                     remaining -= nap
         finally:
             if completed:
-                # Let the already-queued tail drain before signalling completion.
+                # Let the already-buffered tail drain before signalling completion.
                 deadline = time.monotonic() + 5.0
-                while self._dispatch_running.is_set() and time.monotonic() < deadline:
-                    if self._fanout_queue.empty() and all(
-                        worker.queue.empty() for worker in self._output_workers.values()
-                    ):
+                while self._routing_active.is_set() and time.monotonic() < deadline:
+                    if all(worker.pending_frames() == 0 for worker in self._workers):
                         break
                     time.sleep(0.05)
                 time.sleep(0.2)
-                if on_finished is not None and self._dispatch_running.is_set():
+                if on_finished is not None and self._routing_active.is_set():
                     try:
                         on_finished()
                     except Exception:
                         pass
 
-    def _dispatch_loop(self) -> None:
-        while self._dispatch_running.is_set():
-            try:
-                chunk = self._fanout_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-
-            for worker in self._output_workers.values():
-                worker.push_chunk(chunk, block=self._blocking_fanout)
-
     def stop(self) -> None:
-        self._dispatch_running.clear()
+        self._routing_active.clear()
 
         if self._input_stream is not None:
             self._input_stream.stop()
@@ -886,20 +1100,14 @@ class AudioRouter:
                 self._file_thread.join(timeout=1.0)
             self._file_thread = None
 
-        if self._dispatcher_thread is not None:
-            self._dispatcher_thread.join(timeout=1.0)
-            self._dispatcher_thread = None
-
-        for worker in self._output_workers.values():
+        # Both producers (capture callback, file reader) are now stopped, so no
+        # one can push to the workers; tear them down and drop the references.
+        workers = self._workers
+        self._workers = ()
+        for worker in workers:
             worker.stop()
-        self._output_workers = {}
-        self._blocking_fanout = False
 
-        while not self._fanout_queue.empty():
-            try:
-                self._fanout_queue.get_nowait()
-            except queue.Empty:
-                break
-
-        # Restore the macOS system output device to its pre-routing state.
+        # Release the output lock first, then restore the macOS system output to
+        # its pre-routing state so the user can switch devices freely.
+        self._stop_output_lock()
         self._restore_system_output()
